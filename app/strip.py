@@ -1,17 +1,16 @@
 import board
 import neopixel
-import math
 import time
-from typing import Any
 import numpy as np
+from typing import Tuple, List
 from numpy.typing import NDArray
 
-RGB = tuple[int, int, int]
+RGB = Tuple[int, int, int]
 Pixels = NDArray[np.int64]
 
 
 class Strip:
-    def __init__(self, g_pid, number_of_leds: int, auto_write=False) -> None:
+    def __init__(self, g_pid, number_of_leds: int, auto_write: bool = False) -> None:
         self.pixels = neopixel.NeoPixel(g_pid, number_of_leds, auto_write=auto_write)
 
     @staticmethod
@@ -22,23 +21,31 @@ class Strip:
         self.pixels.fill((0, 0, 0))
         self.pixels.show()
 
+    # ---------- New state-to-state fading (NumPy only for transition math) ----------
+
     def transition(
-        self, led_indexes: list[int], color: RGB, speed_ms: int = 1000
+        self, led_indexes: List[int], color: RGB, speed_ms: int = 1000
     ) -> None:
-        led_fades = [
-            self._fade_rgb(self.pixels[i], color, speed_ms)  # type:ignore
-            for i in led_indexes
-        ]
-        while not self._transition_completed(led_indexes, color):
-            for i in range(len(led_fades)):
-                self._apply_step_to_led(led_indexes[i], led_fades[i], color)
-            self.pixels.show()
-            time.sleep(speed_ms / (250 * 1000))
+        """Fade selected LEDs from current state to 'color'."""
+        start = np.array(self.pixels, dtype=np.float32)
+        end = start.copy()
+        end[led_indexes] = color
+        self._animate_states_np(start, end, speed_ms)
 
     def transition_single_led(
         self, led_index: int, color: RGB, speed_ms: int = 1000
     ) -> None:
         self.transition([led_index], color, speed_ms)
+
+    def transition_to(self, end_state: Pixels, speed_ms: int = 1000) -> None:
+        """Fade the entire strip from current state to 'end_state'."""
+        start = np.array(self.pixels, dtype=np.float32)
+        end = np.array(end_state, dtype=np.float32)
+        if end.shape != start.shape:
+            raise ValueError("end_state shape must match current pixel array shape")
+        self._animate_states_np(start, end, speed_ms)
+
+    # ---------- Existing effects (left as-is, already use NumPy) ----------
 
     def bullet(
         self,
@@ -47,7 +54,7 @@ class Strip:
         *,
         speed_ms: int = 1000,
         width: int = 2,
-        auto_clear=True,
+        auto_clear: bool = True,
     ) -> None:
         original_state = np.array([self.pixels])
         roll_direction = -width if indexes_range.start > indexes_range.stop else width
@@ -67,6 +74,7 @@ class Strip:
             next_state = np.roll(next_state, roll_direction, axis=1)
             states = np.concatenate((states, next_state), axis=0)
 
+        breakpoint()
         self._apply_states(list(states), speed_ms)
         if auto_clear:
             self._apply_states(list(original_state), speed_ms)
@@ -78,51 +86,40 @@ class Strip:
         for _ in indexes_range:
             next_state = np.minimum(np.roll(next_state, 3) + next_state, 255)
             states.append(next_state)
-
         self._apply_states(states, speed_ms)
 
-    def _apply_state(self, state: Pixels) -> None:
-        for i in range(len(state)):
-            self.pixels[i] = state[i]
+    # ---------- Internal helpers ----------
 
-    def _apply_states(self, states: list[Pixels], speed_ms: int) -> None:
+    def _apply_state(self, state: Pixels) -> None:
+        # Fast slice assignment. Convert to list[tuple[int,int,int]] once.
+        self.pixels[:] = [tuple(map(int, row)) for row in state]
+
+    def _apply_states(self, states: List[Pixels], speed_ms: int) -> None:
+        n = max(1, len(states))
+        delay = speed_ms / 1000.0 / n
         for state in states:
             self._apply_state(state)
             self.pixels.show()
-            time.sleep(speed_ms / 1000 / len(states))
+            time.sleep(delay)
 
-    def _apply_step_to_led(self, led_index: int, fade: tuple, color: RGB) -> None:
-        fade_r, fade_g, fade_b = fade
-        end_r, end_g, end_b = color
-
-        current_r, current_g, current_b = self.pixels[led_index]
-
-        step_r, min_max_r = fade_r
-        step_g, min_max_g = fade_g
-        step_b, min_max_b = fade_b
-
-        current_r = min_max_r(current_r + step_r, end_r)
-        current_g = min_max_g(current_g + step_g, end_g)
-        current_b = min_max_b(current_b + step_b, end_b)
-
-        self.pixels[led_index] = (current_r, current_g, current_b)
-
-    def _fade_rgb(self, start_color: RGB, end_color: RGB, speed_ms: int) -> tuple:
-        return (
-            self._fade_color_channel(start_color[0], end_color[0], speed_ms),
-            self._fade_color_channel(start_color[1], end_color[1], speed_ms),
-            self._fade_color_channel(start_color[2], end_color[2], speed_ms),
-        )
-
-    def _fade_color_channel(
-        self, start_value: int, end_value: int, speed_ms: int
-    ) -> tuple[int, Any]:
-        diff = end_value - start_value
-        step = diff / speed_ms
-        if diff >= 0:
-            return (math.ceil(step), min)
-        else:
-            return (math.floor(step), max)
-
-    def _transition_completed(self, led_indexes: list[int], color: RGB) -> bool:
-        return all((self.pixels[i] == list(color) for i in led_indexes))
+    def _animate_states_np(
+        self,
+        start: NDArray[np.floating],
+        end: NDArray[np.floating],
+        speed_ms: int,
+        fps: int = 250,
+    ) -> None:
+        """
+        Generate frames with NumPy only:
+        frames = round(linspace(start, end, steps+1)).
+        """
+        steps = max(1, int(round(fps * speed_ms / 1000.0)))
+        # Shape: (steps+1, n_leds, 3)
+        frames = np.linspace(start, end, num=steps + 1, endpoint=True, dtype=np.float32)
+        # Skip the initial frame because it's the current state
+        delay = speed_ms / 1000.0 / steps
+        for f in frames[1:]:
+            frame_i = np.rint(f).clip(0, 255).astype(np.uint8)
+            self._apply_state(frame_i)
+            self.pixels.show()
+            time.sleep(delay)

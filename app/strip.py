@@ -74,7 +74,6 @@ class Strip:
             next_state = np.roll(next_state, roll_direction, axis=1)
             states = np.concatenate((states, next_state), axis=0)
 
-        breakpoint()
         self._apply_states(list(states), speed_ms)
         if auto_clear:
             self._apply_states(list(original_state), speed_ms)
